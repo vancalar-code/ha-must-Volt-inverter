@@ -4,13 +4,17 @@ import contextlib
 
 from datetime import timedelta
 
+# Not "import time": the time.py platform of this package would shadow it
+from time import monotonic
+
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.exceptions import ConfigEntryNotReady
+from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.event import async_track_time_interval
 from pymodbus.client import AsyncModbusSerialClient, AsyncModbusTcpClient, AsyncModbusUdpClient
+from pymodbus.exceptions import ModbusException
 
 from homeassistant.const import (
     CONF_NAME,
@@ -72,6 +76,10 @@ PLATFORMS = [
     Platform.TIME,
 ]
 _LOGGER = logging.getLogger(__name__)
+
+# Seconds without any answer from the inverter before its entities become unavailable.
+# A single failed poll must not flip them, as that could trigger automations.
+UNAVAILABLE_AFTER = 30
 
 
 async def async_setup(hass, config):
@@ -168,6 +176,8 @@ class MustInverter:
         self._device_id = entry.options.get(CONF_DEVICE_ID, DEFAULT_DEVICE_ID)
         self._scan_interval = timedelta(seconds=entry.options.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL))
         self._reading = False
+        self._last_answer = None
+        self.available = False
         self.registers = {}
         self.data = {}
 
@@ -190,21 +200,38 @@ class MustInverter:
             self.close()
 
     async def _async_refresh_modbus_data(self, now=None):
-        if not await self._check_and_reopen():
-            _LOGGER.warning("not connected, skipping refresh")
-            return False
-
         try:
-            update_result = await self.read_modbus_data()
-
-            if update_result:
-                for update_callback in self._callbacks:
-                    update_callback()
+            if await self._check_and_reopen():
+                update_result = await self.read_modbus_data()
+            else:
+                _LOGGER.warning("not connected, skipping refresh")
+                update_result = False
         except Exception:
             _LOGGER.exception("error reading inverter data", exc_info=True)
             update_result = False
 
+        # Checked on skipped polls too: a read of a silent inverter can take minutes
+        availability_changed = self._update_availability()
+
+        if update_result or availability_changed:
+            for update_callback in self._callbacks:
+                update_callback()
+
         return update_result
+
+    def _update_availability(self):
+        """Update availability from the last answer, return True when it changed."""
+        available = self._last_answer is not None and monotonic() - self._last_answer < UNAVAILABLE_AFTER
+
+        if available == self.available:
+            return False
+
+        self.available = available
+        if available:
+            _LOGGER.info("inverter is answering, entities are available")
+        else:
+            _LOGGER.warning("no answer from the inverter for %s s, entities are unavailable", UNAVAILABLE_AFTER)
+        return True
 
     @property
     def name(self):
@@ -254,17 +281,22 @@ class MustInverter:
         return result
 
     async def write_modbus_data(self, address, value):
-        await self._check_and_reopen()
+        if not await self._check_and_reopen():
+            raise HomeAssistantError(f"Error writing {value} to register {address}: inverter not connected")
 
         _LOGGER.debug("writing modbus data: %s %s", address, value)
-        async with self._lock:
-            response = await self._client.write_register(address=address, value=value, device_id=self._device_id)
+        try:
+            async with self._lock:
+                response = await self._client.write_register(address=address, value=value, device_id=self._device_id)
+        except ModbusException as ex:
+            _LOGGER.error("error writing modbus data at address %s: %s", address, ex)
+            raise HomeAssistantError(f"Error writing {value} to register {address}: {ex}") from ex
 
         if response.isError():
-            _LOGGER.error("error writing modbus data: %s", response)
-        else:
-            _LOGGER.debug("successfully wrote modbus data: %s %s", address, value)
+            _LOGGER.error("error writing modbus data at address %s: %s", address, response)
+            raise HomeAssistantError(f"Error writing {value} to register {address}: {response}")
 
+        _LOGGER.debug("successfully wrote modbus data: %s %s", address, value)
         return response
 
     async def read_modbus_data(self):
@@ -312,59 +344,71 @@ class MustInverter:
 
         read = {}
 
-        for register in registersAddresses:
-            if self.has_extra_registers:
-                await asyncio.sleep(0.1)
+        try:
+            for register in registersAddresses:
+                if self.has_extra_registers:
+                    await asyncio.sleep(0.1)
 
-            start = register[0]
-            end = register[1]
-            count = end - start + 1
+                start = register[0]
+                end = register[1]
+                count = end - start + 1
 
-            try:
-                _LOGGER.debug("reading modbus data from %s to %s (%s)", start, end, count)
+                try:
+                    _LOGGER.debug("reading modbus data from %s to %s (%s)", start, end, count)
 
-                if not await self._check_and_reopen():
-                    break
+                    if not await self._check_and_reopen():
+                        break
 
-                async with self._lock:
-                    response = await self._client.read_holding_registers(
-                        address=start, count=count, device_id=self._device_id
-                    )
-                if response.isError():
-                    _LOGGER.error("error reading modbus data at address %s: %s", start, response)
-                elif len(response.registers) != count:
-                    _LOGGER.warning(
-                        "wrong number of registers read at address %s, expected %s, got %s - this usually is caused by concurrent access to modbus (usb/wifi/rs485), please remove other devices",
-                        start,
-                        count,
-                        len(response.registers),
-                    )
-                    _LOGGER.debug("Received registers (wrong): %s", response.registers)
+                    async with self._lock:
+                        response = await self._client.read_holding_registers(
+                            address=start, count=count, device_id=self._device_id
+                        )
+                    if not response.isError():
+                        self._last_answer = monotonic()
 
-                    ir.async_create_issue(
-                        self._hass,
-                        DOMAIN,
-                        "mismatched_registers",
-                        is_fixable=False,
-                        severity=ir.IssueSeverity.ERROR,
-                        translation_key="mismatched_registers",
-                        is_persistent=False,
-                        learn_more_url="https://github.com/mukaschultze/ha-must-inverter/issues/47",
-                    )
-                else:
-                    _LOGGER.debug("Correctly read %s registers from start %s", count, start)
-                    for i in range(count):
-                        read[start + i] = response.registers[i]
-                    self.data.update(register[2](read))
-            except asyncio.exceptions.CancelledError:
-                _LOGGER.warning("cancelled modbus read")
-                raise
-            except:
-                _LOGGER.error("error reading modbus data at address %s", start, exc_info=True)
+                    if response.isError():
+                        _LOGGER.error("error reading modbus data at address %s: %s", start, response)
+                    elif len(response.registers) != count:
+                        _LOGGER.warning(
+                            "wrong number of registers read at address %s, expected %s, got %s - this usually is caused by concurrent access to modbus (usb/wifi/rs485), please remove other devices",
+                            start,
+                            count,
+                            len(response.registers),
+                        )
+                        _LOGGER.debug("Received registers (wrong): %s", response.registers)
+
+                        ir.async_create_issue(
+                            self._hass,
+                            DOMAIN,
+                            "mismatched_registers",
+                            is_fixable=False,
+                            severity=ir.IssueSeverity.ERROR,
+                            translation_key="mismatched_registers",
+                            is_persistent=False,
+                            learn_more_url="https://github.com/mukaschultze/ha-must-inverter/issues/47",
+                        )
+                    else:
+                        _LOGGER.debug("Correctly read %s registers from start %s", count, start)
+                        for i in range(count):
+                            read[start + i] = response.registers[i]
+                        self.data.update(register[2](read))
+                except asyncio.exceptions.CancelledError:
+                    _LOGGER.warning("cancelled modbus read")
+                    raise
+                except:
+                    _LOGGER.error("error reading modbus data at address %s", start, exc_info=True)
+        finally:
+            # Also released when the read is cancelled, otherwise every next poll would be skipped
+            self._reading = False
 
         _LOGGER.debug("finished reading modbus data, %s", read)
+
+        if not read:
+            # self.data still holds the previous values, don't report them as fresh
+            _LOGGER.warning("no data could be read from the inverter")
+            return False
+
         self.registers = read
-        self._reading = False
 
         if self.data["InverterSerialNumber"] == 0xFFFFFFFF or self.data["InverterSerialNumber"] == 0:
             ir.async_create_issue(
